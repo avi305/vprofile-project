@@ -1,0 +1,108 @@
+def IMAGE_NAME = "598558969221.dkr.ecr.us-east-1.amazonaws.com/vprofileappimg"
+def VPROFILE_REGISTRY = "https://598558969221.dkr.ecr.us-east-1.amazonaws.com"
+def REGISTRY_CREDENTIAL = 'ecr:us-east-1:awscreds'
+def COLOR_MAP = [
+    SUCCESS: 'good',
+    FAILURE: 'danger'
+]
+
+pipeline {
+    agent any
+    tools {
+        maven "MAVEN3.9"
+        jdk "JDK17"
+    }
+
+    stages {
+        stage("Fetch the code") {
+            steps {
+                git branch: 'docker', url: 'https://github.com/hkhcoder/vprofile-project.git'
+            }
+        }
+
+        stage("Build the project") {
+            steps {
+                sh 'mvn install -DskipTests'
+            }
+            post {
+                success {
+                    echo "Build successful, archiving artifacts..."
+                    archiveArtifacts artifacts: '**/*.war'
+                }
+            }
+        }
+
+        stage('Cleanup build artifacts') {
+            steps {
+                sh 'find . -type f -name "*.war" -delete || true'
+            }
+        }
+
+        stage("Unit Test & Coverage") {
+            steps {
+                sh 'mvn test'
+            }
+        }
+
+        stage("Checkstyle Analysis") {
+            steps {
+                sh 'mvn checkstyle:checkstyle'
+            }
+        }
+
+        stage("Sonar code analysis") {
+            steps {
+                script {
+                    def scannerHome = tool 'sonar8.0'
+                    withSonarQubeEnv('sonarserver') {
+                        sh """
+                            ${scannerHome}/bin/sonar-scanner \
+                            -Dsonar.projectKey=vprofile \
+                            -Dsonar.projectName='VProfile Project' \
+                            -Dsonar.sources=src \
+                            -Dsonar.java.binaries=target/classes \
+                            -Dsonar.checkstyle.reportPaths=target/checkstyle-result.xml \
+                            -Dsonar.coverage.jacoco.xmlReportPaths=target/site/jacoco/jacoco.xml
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Build App Image') {
+            steps {
+                script {
+                    dockerImage = docker.build( IMAGE_NAME + ":${env.BUILD_NUMBER}", "./Docker-files/app/multistage/")
+                }
+            }
+        }
+
+        stage('Upload App Image') {
+            steps{
+                script {
+                    docker.withRegistry( VPROFILE_REGISTRY, REGISTRY_CREDENTIAL ) {
+                        dockerImage.push("${env.BUILD_NUMBER}")
+                        dockerImage.push('latest')
+                    }
+                }
+            }
+        }
+
+        stage('Remove Container Images') {
+            steps {
+                sh 'docker rmi -f $(docker images -a -q)'
+            }
+        }
+    }
+
+    post {
+        always {
+            echo 'Slack notifications.'
+            script {
+                slackSend channel: '#devopscicd',
+                    color: COLOR_MAP[currentBuild.currentResult],
+                    message: "*${currentBuild.currentResult}:* Job ${env.JOB_NAME} build ${env.BUILD_NUMBER}"
+            }
+        }
+    }
+}
